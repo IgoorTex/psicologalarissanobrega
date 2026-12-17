@@ -15,6 +15,94 @@
   let premiumMotionReady = false;
   let premiumMotionLibraries;
 
+  /* ===== Rastreamento (Meta Pixel + dataLayer/GTM) ===== */
+  window.dataLayer = window.dataLayer || [];
+  const trackingDebug = /[?&]debug_tracking=1/.test(window.location.search);
+  const firedOnce = {};
+  let lastCtaLabel = "";
+
+  function newEventId(prefix) {
+    return prefix + "-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+  }
+
+  function debugLog(channel, name, data) {
+    if (!trackingDebug) return;
+    let panel = document.getElementById("tracking-debug-panel");
+    if (!panel) {
+      panel = document.createElement("pre");
+      panel.id = "tracking-debug-panel";
+      panel.style.cssText = "position:fixed;left:8px;bottom:8px;z-index:2147483647;max-width:min(560px,95vw);max-height:45vh;overflow:auto;margin:0;padding:10px 12px;background:rgba(10,12,10,.92);color:#b9f6ca;font:12px/1.45 ui-monospace,Menlo,monospace;border-radius:8px;white-space:pre-wrap;pointer-events:none";
+      document.body.appendChild(panel);
+    }
+    const line = new Date().toLocaleTimeString("pt-BR") + "  [" + channel + "] " + name + (data ? " " + JSON.stringify(data) : "");
+    panel.textContent += line + "\n";
+    panel.scrollTop = panel.scrollHeight;
+  }
+
+  function metaTrack(name, params, eventId, custom) {
+    if (typeof window.fbq !== "function") return;
+    const options = eventId ? { eventID: eventId } : undefined;
+    window.fbq(custom ? "trackCustom" : "track", name, params || {}, options);
+    debugLog("Meta", name, Object.assign({}, params, eventId ? { eventID: eventId } : {}));
+  }
+
+  function pushDataLayer(payload) {
+    window.dataLayer.push(payload);
+    const clone = Object.assign({}, payload);
+    delete clone.eventCallback;
+    if (clone.user_data) clone.user_data = "(dados do lead)";
+    debugLog("GTM", payload.event, clone);
+  }
+
+  function normalizePhoneBR(raw) {
+    const digits = String(raw || "").replace(/\D/g, "");
+    return digits ? "+55" + digits : "";
+  }
+
+  function trackFormOpen() {
+    if (firedOnce.formOpen) return;
+    firedOnce.formOpen = true;
+    pushDataLayer({ event: "form_start", form_name: "pre_conversa", cta_label: lastCtaLabel });
+    metaTrack("ViewContent", { content_name: "Formulario pre-conversa", content_category: "Agendamento" });
+  }
+
+  function trackStepComplete(stepIndex) {
+    const stepNumber = stepIndex + 1;
+    const key = "step" + stepNumber;
+    if (firedOnce[key]) return;
+    firedOnce[key] = true;
+    pushDataLayer({ event: "form_step", form_name: "pre_conversa", form_step: stepNumber });
+    if (stepNumber === 2) metaTrack("PreencheuTelefone", { content_name: "Formulario pre-conversa" }, null, true);
+  }
+
+  function trackLeadSubmit(name, phone, qualified, done) {
+    const eventId = newEventId("lead");
+    let finished = false;
+    function finish() {
+      if (finished) return;
+      finished = true;
+      done();
+    }
+    const firstName = String(name || "").trim().split(/\s+/)[0] || "";
+    if (qualified) {
+      metaTrack("Lead", { content_name: "Formulario pre-conversa", content_category: "Agendamento", lead_quality: "qualificado" }, eventId);
+      pushDataLayer({
+        event: "generate_lead",
+        form_name: "pre_conversa",
+        lead_quality: "qualificado",
+        event_id: eventId,
+        user_data: { phone_number: normalizePhoneBR(phone), address: { first_name: firstName.toLowerCase(), country: "BR" } },
+        eventCallback: finish,
+        eventTimeout: 1500
+      });
+    } else {
+      metaTrack("LeadDesqualificado", { content_name: "Formulario pre-conversa", lead_quality: "desqualificado" }, eventId, true);
+      pushDataLayer({ event: "lead_unqualified", form_name: "pre_conversa", lead_quality: "desqualificado", event_id: eventId, eventCallback: finish, eventTimeout: 1500 });
+    }
+    // Garante que o redirecionamento acontece mesmo se o GTM estiver bloqueado.
+    window.setTimeout(finish, 900);
+  }
+
   function stopLegacyPointerEffect(event) {
     event.stopPropagation();
   }
@@ -377,6 +465,7 @@
   }
 
   function openForm() {
+    trackFormOpen();
     modal.setAttribute("aria-hidden", "false");
     body.classList.add("lead-form-open");
     showStep(currentStep);
@@ -395,12 +484,16 @@
     const contactLink = event.target.closest(contactSelector);
     if (contactLink) {
       event.preventDefault();
+      lastCtaLabel = (contactLink.textContent || "").replace(/\s+/g, " ").replace(/[↗↓]/g, "").trim().slice(0, 80);
       openForm();
       return;
     }
 
     const nextButton = event.target.closest("[data-lead-next]");
-    if (nextButton && validateStep(currentStep)) showStep(currentStep + 1);
+    if (nextButton && validateStep(currentStep)) {
+      trackStepComplete(currentStep);
+      showStep(currentStep + 1);
+    }
 
     const backButton = event.target.closest("[data-lead-back]");
     if (backButton) {
@@ -426,7 +519,10 @@
   form.addEventListener("keydown", function (event) {
     if (event.key === "Enter" && event.target.matches('input[type="text"], input[type="tel"]')) {
       event.preventDefault();
-      if (validateStep(currentStep)) showStep(currentStep + 1);
+      if (validateStep(currentStep)) {
+        trackStepComplete(currentStep);
+        showStep(currentStep + 1);
+      }
     }
   });
 
@@ -447,7 +543,16 @@
     const submitButton = form.querySelector(".lead-form-submit");
     submitButton.disabled = true;
     submitButton.textContent = "Abrindo WhatsApp…";
-    window.location.assign("https://wa.me/" + whatsappNumber + "?text=" + encodeURIComponent(message));
+    const qualified = awareness.indexOf("Sim") === 0;
+    trackLeadSubmit(name, phone, qualified, function () {
+      if (trackingDebug) {
+        debugLog("Site", "redirecionaria para o WhatsApp (bloqueado no modo debug)");
+        submitButton.disabled = false;
+        submitButton.textContent = "Continuar no WhatsApp →";
+        return;
+      }
+      window.location.assign("https://wa.me/" + whatsappNumber + "?text=" + encodeURIComponent(message));
+    });
   });
 
   prepareContactLinks(document);
@@ -464,6 +569,20 @@
   }).observe(document.getElementById("root"), { childList: true, subtree: true });
 
   window.setTimeout(startPremiumMotion, 4800);
+
+  if (trackingDebug) {
+    debugLog("Meta", "PageView (disparado no <head>)");
+    window.addEventListener("load", function () {
+      window.setTimeout(function () {
+        const gtm = window.google_tag_manager || {};
+        debugLog("Status", "verificação das bibliotecas", {
+          metaPixelCarregado: !!(window.fbq && typeof window.fbq.getState === "function"),
+          gtmCarregado: !!gtm["GTM-KJJ2LT7F"],
+          tagsGoogleAtivas: Object.keys(gtm).filter(function (key) { return /^(G-|AW-|GT-)/.test(key); })
+        });
+      }, 2500);
+    });
+  }
 
   if (window.location.hash === "#lead-form") openForm();
 })();
